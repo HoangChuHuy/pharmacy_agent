@@ -4,13 +4,28 @@ from langchain.memory import ConversationBufferMemory
 from src.config.configs import *
 from loguru import logger
 from src.agent.tools import search_by_name, search_by_query, recommend_alternatives, recommend_by_indications
-from typing import Annotated, Any, Dict, List, TypedDict
+from typing import Annotated, Any, Dict, List, Literal, TypedDict
+from pydantic import BaseModel, Field
 import operator
-import json
 
 
 import warnings
 warnings.filterwarnings('ignore')
+
+
+MAX_STEPS_PER_PLAN = 2
+
+ToolName = Literal["search_by_name", "search_by_query", "recommend_alternatives", "recommend_by_indications"]
+
+
+class PlanStep(BaseModel):
+    tool: ToolName = Field(description="Tên tool cần gọi")
+    query: str = Field("", description="Tên thuốc (search_by_name, recommend_alternatives) hoặc câu truy vấn tiếng Việt (search_by_query). Để trống với recommend_by_indications")
+    indications: List[str] = Field(default_factory=list, description="Chỉ dùng cho recommend_by_indications: danh sách triệu chứng hoặc chỉ định")
+
+
+class Plan(BaseModel):
+    steps: List[PlanStep] = Field(default_factory=list, description="Các bước cần thực hiện, để rỗng nếu không tool nào phù hợp")
 
 
 class AgentState(TypedDict, total=False):
@@ -37,6 +52,7 @@ class RAGAgentSystem:
             "recommend_alternatives": recommend_alternatives,
             "recommend_by_indications": recommend_by_indications
         }
+        self.planner_llm = self.llm.with_structured_output(Plan)
         self.memory = ConversationBufferMemory(memory_key="chat_history", return_messages=True)
         self.graph = self._build_graph()
 
@@ -70,51 +86,35 @@ class RAGAgentSystem:
                 - All planned queries must strictly reflect the content and meaning of the user’s original question — NO assumptions or invented sub-questions are allowed.
                 - All queries must be written in **Vietnamese**.
                 - Medicine names (if used) must be a **single word only** (no compound names).
-                - When using tool `recommend_by_indications`, extract all relevant symptoms or indications from the user question and pass them as a **list** of strings.
+                - When using tool `recommend_by_indications`, extract all relevant symptoms or indications from the user question into `indications`.
 
-                - You can use a maximum of 2 tools in total per user query.
+                - You can use a maximum of {MAX_STEPS_PER_PLAN} tools in total per user query.
 
-            Output format (strictly follow this format — one tool per line):
-            Tool: <tool_name> | Query: <query_content>
-            
-            For tool `recommend_by_indications`, <query_content> must be a **JSON list** of strings representing symptoms or indications.
-
-            If none of the tools are suitable for the user question, return nothing.
+            If none of the tools are suitable for the user question, return an empty list of steps.
 
             Examples:
 
             Question: Thuốc Paracetamol có giá bao nhiêu?
-            Tool: search_by_name| Query: Paracetamol
+            → tool=search_by_name, query="Paracetamol"
 
             Question: Loại thuốc tương tự thuốc Naname?
-            Tool: recommend_alternatives| Query: Naname
+            → tool=recommend_alternatives, query="Naname"
 
             Question: Cách sử dụng thuốc Panadol?
-            Tool: search_by_query| Query: Cách sử dụng thuốc Panadol?
+            → tool=search_by_query, query="Cách sử dụng thuốc Panadol?"
 
             Question: Tôi bị sốt và đau đầu, nên uống thuốc gì?
-            Tool: recommend_by_indications| Query: ["sốt", "đau đầu"]
-
-            Now, carefully plan your subqueries:
-                    ...
+            → tool=recommend_by_indications, indications=["sốt", "đau đầu"]
             """
 
-        # Truyền vào Gemini LLM
-        response = self.llm.invoke(prompt).content
-        logger.info("response: {}", repr(response))
+        try:
+            response = self.planner_llm.invoke(prompt)
+            steps = response.steps if response else []
+        except Exception as err:
+            logger.error("[Planner] Lỗi khi tạo plan: {}", err)
+            steps = []
 
-        plan = []
-        for line in response.split("\n"):
-            if "Tool:" in line and "Query:" in line:
-                parts = line.split("|")
-                tool_part = [p for p in parts if "Tool:" in p][0]
-                query_part = [p for p in parts if "Query:" in p][0]
-
-                tool_name = tool_part.replace("Tool:", "").strip()
-                query = query_part.replace("Query:", "").strip()
-
-                plan.append({"tool": tool_name, "query": query})
-
+        plan = [step.model_dump() for step in steps[:MAX_STEPS_PER_PLAN]]
         logger.info("[Planner] Plan tạo ra: {}", plan)
 
         return {"plan": plan, "current_index": 0}
@@ -133,8 +133,12 @@ class RAGAgentSystem:
         tool = self.tools.get(tool_name)
         if not tool:
             result = f"Tool '{tool_name}' không tồn tại."
+        elif tool_name == "recommend_by_indications":
+            indications = step.get("indications") or [query]
+            query = ", ".join(indications)
+            result = tool.run({"indications": indications})
         else:
-            result = tool.run({"indications": json.loads(query)}) if tool_name == 'recommend_by_indications' else tool.run(query)
+            result = tool.run(query)
 
         return {
             "results": [{"tool": tool_name, "query": query, "result": result}],
