@@ -28,9 +28,29 @@ class Plan(BaseModel):
     steps: List[PlanStep] = Field(default_factory=list, description="Các bước cần thực hiện, để rỗng nếu không tool nào phù hợp")
 
 
+Intent = Literal["medicine", "chitchat", "out_of_scope", "emergency"]
+
+
+class Route(BaseModel):
+    intent: Intent = Field(description="Loại câu hỏi của người dùng")
+
+
+EMERGENCY_MESSAGE = (
+    "⚠️ Các dấu hiệu bạn mô tả có thể là tình trạng khẩn cấp. "
+    "Vui lòng gọi ngay cấp cứu 115 hoặc đến cơ sở y tế gần nhất, "
+    "và không tự ý dùng thêm thuốc trong lúc chờ hỗ trợ. "
+    "Nếu có thể, hãy nhờ người thân ở bên cạnh bạn."
+)
+
+
+def format_history(chat_history: List[Any]) -> str:
+    return "\n".join([f"{msg.type}: {msg.content}" for msg in chat_history])
+
+
 class AgentState(TypedDict, total=False):
     question: str
     chat_history: List[Any]
+    intent: str
     plan: List[Dict[str, Any]]
     current_index: int
     # Kết quả của các tool được cộng dồn qua reducer, node chỉ trả về phần mới
@@ -52,15 +72,78 @@ class RAGAgentSystem:
             "recommend_alternatives": recommend_alternatives,
             "recommend_by_indications": recommend_by_indications
         }
+        self.router_llm = self.llm.with_structured_output(Route)
         self.planner_llm = self.llm.with_structured_output(Plan)
         self.memory = ConversationBufferMemory(memory_key="chat_history", return_messages=True)
         self.graph = self._build_graph()
 
+    def _router_node(self, state: AgentState):
+        question = state["question"]
+        history_str = format_history(state.get("chat_history", []))
+
+        prompt = f"""
+            You are the router of a Vietnamese pharmacy assistant. Classify the user's latest question into exactly one intent:
+
+            - medicine: questions about medicines (price, usage, dosage, side effects, ingredients, storage, alternatives),
+              common symptoms where the user wants a medicine suggestion, or follow-up questions about a medicine mentioned in the history.
+            - chitchat: greetings, thanks, small talk, or asking what the assistant can do.
+            - out_of_scope: anything unrelated to medicines or health.
+            - emergency: signs of a life-threatening situation, e.g. difficulty breathing, severe chest pain, seizures,
+              loss of consciousness, overdose or poisoning, severe allergic reaction (swollen lips/throat), heavy bleeding,
+              or intent to self-harm.
+
+            History:
+            {history_str}
+
+            Question:
+            {question}
+            """
+
+        try:
+            response = self.router_llm.invoke(prompt)
+            intent = response.intent if response else "medicine"
+        except Exception as err:
+            logger.error("[Router] Lỗi khi phân loại câu hỏi: {}", err)
+            intent = "medicine"
+
+        logger.info("[Router] Intent: {}", intent)
+        return {"intent": intent}
+
+    def _route_by_intent(self, state: AgentState):
+        return "Planner" if state.get("intent", "medicine") == "medicine" else "Responder"
+
+    def _responder_node(self, state: AgentState):
+        intent = state.get("intent")
+        if intent == "emergency":
+            return {"final_answer": EMERGENCY_MESSAGE}
+
+        if intent == "chitchat":
+            instruction = (
+                "Reply naturally and briefly to the user. If relevant, introduce what you can help with: "
+                "looking up medicine prices, usage, dosage, side effects, ingredients, suggesting alternative "
+                "medicines, and suggesting medicines for common symptoms."
+            )
+        else:
+            instruction = (
+                "The question is outside your scope. Politely explain that you only support questions about "
+                "medicines and give one short example of a question you can answer."
+            )
+
+        prompt = f"""
+            You are a friendly Vietnamese pharmacy assistant. {instruction}
+            Answer in Vietnamese.
+
+            History:
+            {format_history(state.get("chat_history", []))}
+
+            Question:
+            {state["question"]}
+            """
+        return {"final_answer": self.llm.invoke(prompt).content}
+
     def _planner_node(self, state: AgentState):
         question = state["question"]
-        chat_history = state.get("chat_history", [])
-
-        history_str = "\n".join([f"{msg.type}: {msg.content}" for msg in chat_history])
+        history_str = format_history(state.get("chat_history", []))
 
         allowed_tools = list(self.tools.keys())
         tool_list_str = "\n".join([f"- {tool}" for tool in allowed_tools])
@@ -151,10 +234,9 @@ class RAGAgentSystem:
     def _summarizer_node(self, state: AgentState):
         question = state["question"]
         results = state.get("results", [])
-        chat_history = state.get("chat_history", [])
 
         context = "\n".join([f"- {r['query']}: {r['result']}" for r in results])
-        history_str = "\n".join([f"{msg.type}: {msg.content}" for msg in chat_history])
+        history_str = format_history(state.get("chat_history", []))
 
         prompt = f"""You are an AI-powered assistant designed to answer user questions related to pharmaceuticals and medications using a Retrieval-Augmented Generation (RAG) system. You will receive retrieved information from a knowledge base that may or may not directly relate to the user's question.
 
@@ -180,11 +262,18 @@ class RAGAgentSystem:
 
     def _build_graph(self):
         builder = StateGraph(AgentState)
+        builder.add_node("Router", self._router_node)
+        builder.add_node("Responder", self._responder_node)
         builder.add_node("Planner", self._planner_node)
         builder.add_node("Executor", self._executor_node)
         builder.add_node("Summarizer", self._summarizer_node)
 
-        builder.set_entry_point("Planner")
+        builder.set_entry_point("Router")
+        builder.add_conditional_edges("Router", self._route_by_intent, {
+            "Planner": "Planner",
+            "Responder": "Responder"
+        })
+        builder.add_edge("Responder", END)
         builder.add_edge("Planner", "Executor")
         builder.add_conditional_edges("Executor", self._should_continue, {
             True: "Executor",
