@@ -104,10 +104,22 @@ This will start the Gradio interface at `http://localhost:8080`.
 
 ## How it Works
 
-The application uses a RAG agent to answer questions about medicines. The agent is built using `langgraph` and consists of three main components:
+The application uses a RAG agent to answer questions about medicines. The agent is built using `langgraph`:
 
-1.  **Planner**: This component receives the user's question and creates a plan of execution. It decides which tool to use based on the user's intent.
-2.  **Executor**: This component executes the plan created by the planner. It calls the appropriate tool with the given query and retrieves the information.
-3.  **Summarizer**: This component receives the information from the executor and generates a final response to the user.
+```
+START → Router ─┬─ chitchat / out_of_scope / emergency → Responder → END
+                └─ medicine → Planner → Executor (loop over steps) → Grader
+                                 ↑                                     │
+                                 └──────── not enough info ────────────┤
+                                                                       ↓
+                                                         Summarizer → END
+```
+
+1.  **Router**: Classifies the question as `medicine`, `chitchat`, `out_of_scope` or `emergency`.
+2.  **Responder**: Answers greetings and out-of-scope questions directly, and returns a fixed safety message for emergencies.
+3.  **Planner**: Creates a structured plan (Pydantic `Plan`) of at most `MAX_STEPS_PER_PLAN` tool calls. On re-plan it sees previous attempts and the Grader's feedback, and repeated steps are filtered out.
+4.  **Executor**: Runs each step of the plan. A failing tool is treated as an empty result.
+5.  **Grader**: Checks whether the retrieved information is enough to answer. If not, it sends feedback back to the Planner, up to `MAX_PLAN_ITERATIONS` planning rounds.
+6.  **Summarizer**: Generates the final answer from the retrieved information.
 
 The agent uses a combination of a Neo4j graph database and a Qdrant vector database to retrieve information. The Neo4j database stores structured information about medicines, such as their names, types, and indications. The Qdrant database stores unstructured information, such as descriptions and usage instructions. 
