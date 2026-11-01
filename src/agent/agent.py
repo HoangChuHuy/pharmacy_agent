@@ -14,6 +14,8 @@ warnings.filterwarnings('ignore')
 
 
 MAX_STEPS_PER_PLAN = 2
+# Tổng số vòng Planner tối đa (lần đầu + các lần re-plan theo feedback của Grader)
+MAX_PLAN_ITERATIONS = 2
 
 ToolName = Literal["search_by_name", "search_by_query", "recommend_alternatives", "recommend_by_indications"]
 
@@ -43,8 +45,21 @@ EMERGENCY_MESSAGE = (
 )
 
 
+class Grade(BaseModel):
+    sufficient: bool = Field(description="True nếu thông tin đã thu thập đủ để trả lời câu hỏi")
+    feedback: str = Field("", description="Nếu chưa đủ: còn thiếu thông tin gì và nên thử tool hoặc truy vấn nào khác")
+
+
 def format_history(chat_history: List[Any]) -> str:
     return "\n".join([f"{msg.type}: {msg.content}" for msg in chat_history])
+
+
+def has_content(result: Any) -> bool:
+    return bool(result.strip()) if isinstance(result, str) else bool(result)
+
+
+def step_key(tool: str, query: str) -> tuple:
+    return (tool, query.strip().lower())
 
 
 class AgentState(TypedDict, total=False):
@@ -55,6 +70,10 @@ class AgentState(TypedDict, total=False):
     current_index: int
     # Kết quả của các tool được cộng dồn qua reducer, node chỉ trả về phần mới
     results: Annotated[List[Dict[str, Any]], operator.add]
+    # Số vòng Planner đã chạy và nhận xét của Grader cho vòng tiếp theo
+    iteration: int
+    sufficient: bool
+    feedback: str
     final_answer: str
 
 
@@ -74,6 +93,7 @@ class RAGAgentSystem:
         }
         self.router_llm = self.llm.with_structured_output(Route)
         self.planner_llm = self.llm.with_structured_output(Plan)
+        self.grader_llm = self.llm.with_structured_output(Grade)
         self.memory = ConversationBufferMemory(memory_key="chat_history", return_messages=True)
         self.graph = self._build_graph()
 
@@ -190,6 +210,24 @@ class RAGAgentSystem:
             → tool=recommend_by_indications, indications=["sốt", "đau đầu"]
             """
 
+        # Re-plan: cho Planner thấy những gì đã thử và nhận xét của Grader
+        results = state.get("results", [])
+        if results:
+            attempts_str = "\n".join([
+                f"- {r['tool']}(\"{r['query']}\"): {str(r['result'])[:500] if has_content(r['result']) else '(không có kết quả)'}"
+                for r in results
+            ])
+            prompt += f"""
+            Previous attempts (already executed, do NOT repeat the same tool with the same query):
+            {attempts_str}
+
+            Reviewer feedback:
+            {state.get("feedback", "")}
+
+            Plan only the additional steps needed to fill in the missing information,
+            e.g. try a different tool or a different/shorter medicine name. Return an empty list if nothing else can help.
+            """
+
         try:
             response = self.planner_llm.invoke(prompt)
             steps = response.steps if response else []
@@ -197,10 +235,22 @@ class RAGAgentSystem:
             logger.error("[Planner] Lỗi khi tạo plan: {}", err)
             steps = []
 
-        plan = [step.model_dump() for step in steps[:MAX_STEPS_PER_PLAN]]
-        logger.info("[Planner] Plan tạo ra: {}", plan)
+        done = {step_key(r["tool"], r["query"]) for r in results}
+        plan = []
+        for step in steps:
+            step = step.model_dump()
+            query = ", ".join(step["indications"]) if step["tool"] == "recommend_by_indications" and step["indications"] else step["query"]
+            if step_key(step["tool"], query) not in done:
+                plan.append(step)
+        plan = plan[:MAX_STEPS_PER_PLAN]
 
-        return {"plan": plan, "current_index": 0}
+        iteration = state.get("iteration", 0) + 1
+        logger.info("[Planner] Vòng {} - plan tạo ra: {}", iteration, plan)
+
+        return {"plan": plan, "current_index": 0, "iteration": iteration}
+
+    def _route_after_planner(self, state: AgentState):
+        return "Executor" if state.get("plan") else "Summarizer"
 
     def _executor_node(self, state: AgentState):
         index = state.get("current_index", 0)
@@ -214,14 +264,22 @@ class RAGAgentSystem:
         query = step["query"]
 
         tool = self.tools.get(tool_name)
-        if not tool:
-            result = f"Tool '{tool_name}' không tồn tại."
-        elif tool_name == "recommend_by_indications":
+        if tool_name == "recommend_by_indications":
             indications = step.get("indications") or [query]
             query = ", ".join(indications)
-            result = tool.run({"indications": indications})
-        else:
-            result = tool.run(query)
+
+        # Tool lỗi được coi như kết quả rỗng để Grader re-plan sang hướng khác
+        try:
+            if not tool:
+                result = ""
+                logger.warning("[Executor] Tool '{}' không tồn tại", tool_name)
+            elif tool_name == "recommend_by_indications":
+                result = tool.run({"indications": indications})
+            else:
+                result = tool.run(query)
+        except Exception as err:
+            logger.error("[Executor] Lỗi khi chạy {}({}): {}", tool_name, query, err)
+            result = ""
 
         return {
             "results": [{"tool": tool_name, "query": query, "result": result}],
@@ -230,6 +288,45 @@ class RAGAgentSystem:
 
     def _should_continue(self, state: AgentState):
         return state.get("current_index", 0) < len(state.get("plan", []))
+
+    def _grader_node(self, state: AgentState):
+        # Hết lượt re-plan thì không cần chấm nữa, chuyển thẳng sang Summarizer
+        if state.get("iteration", 0) >= MAX_PLAN_ITERATIONS:
+            return {"sufficient": True}
+
+        results = state.get("results", [])
+        if not any(has_content(r["result"]) for r in results):
+            return {
+                "sufficient": False,
+                "feedback": "Tất cả tool đều trả về rỗng. Hãy thử tool khác hoặc tên thuốc ngắn hơn/viết khác đi."
+            }
+
+        context = "\n".join([f"- {r['tool']}(\"{r['query']}\"): {r['result']}" for r in results])
+        prompt = f"""
+            You are reviewing the information retrieved by a pharmacy assistant before it answers the user.
+            Decide whether the retrieved information is enough to answer the question accurately.
+            If not, explain briefly in Vietnamese what is missing and which tool or query could be tried next.
+            Available tools: {", ".join(self.tools.keys())}
+
+            Question:
+            {state["question"]}
+
+            Retrieved information:
+            {context}
+            """
+
+        try:
+            grade = self.grader_llm.invoke(prompt)
+            sufficient, feedback = (grade.sufficient, grade.feedback) if grade else (True, "")
+        except Exception as err:
+            logger.error("[Grader] Lỗi khi đánh giá kết quả: {}", err)
+            sufficient, feedback = True, ""
+
+        logger.info("[Grader] Đủ thông tin: {} - feedback: {}", sufficient, feedback)
+        return {"sufficient": sufficient, "feedback": feedback}
+
+    def _route_after_grader(self, state: AgentState):
+        return "Summarizer" if state.get("sufficient", True) else "Planner"
 
     def _summarizer_node(self, state: AgentState):
         question = state["question"]
@@ -266,6 +363,7 @@ class RAGAgentSystem:
         builder.add_node("Responder", self._responder_node)
         builder.add_node("Planner", self._planner_node)
         builder.add_node("Executor", self._executor_node)
+        builder.add_node("Grader", self._grader_node)
         builder.add_node("Summarizer", self._summarizer_node)
 
         builder.set_entry_point("Router")
@@ -274,10 +372,17 @@ class RAGAgentSystem:
             "Responder": "Responder"
         })
         builder.add_edge("Responder", END)
-        builder.add_edge("Planner", "Executor")
+        builder.add_conditional_edges("Planner", self._route_after_planner, {
+            "Executor": "Executor",
+            "Summarizer": "Summarizer"
+        })
         builder.add_conditional_edges("Executor", self._should_continue, {
             True: "Executor",
-            False: "Summarizer"
+            False: "Grader"
+        })
+        builder.add_conditional_edges("Grader", self._route_after_grader, {
+            "Planner": "Planner",
+            "Summarizer": "Summarizer"
         })
         builder.add_edge("Summarizer", END)
         return builder.compile()
