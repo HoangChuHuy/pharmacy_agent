@@ -4,13 +4,23 @@ from langchain.memory import ConversationBufferMemory
 from src.config.configs import *
 from loguru import logger
 from src.agent.tools import search_by_name, search_by_query, recommend_alternatives, recommend_by_indications
-from langchain.prompts import PromptTemplate
+from typing import Annotated, Any, Dict, List, TypedDict
+import operator
 import json
 
 
 import warnings
 warnings.filterwarnings('ignore')
 
+
+class AgentState(TypedDict, total=False):
+    question: str
+    chat_history: List[Any]
+    plan: List[Dict[str, Any]]
+    current_index: int
+    # Kết quả của các tool được cộng dồn qua reducer, node chỉ trả về phần mới
+    results: Annotated[List[Dict[str, Any]], operator.add]
+    final_answer: str
 
 
 class RAGAgentSystem:
@@ -30,7 +40,7 @@ class RAGAgentSystem:
         self.memory = ConversationBufferMemory(memory_key="chat_history", return_messages=True)
         self.graph = self._build_graph()
 
-    def _planner_node(self, state):
+    def _planner_node(self, state: AgentState):
         question = state["question"]
         chat_history = state.get("chat_history", [])
 
@@ -88,11 +98,9 @@ class RAGAgentSystem:
             Now, carefully plan your subqueries:
                     ...
             """
-        prompt_template = PromptTemplate(template=prompt, input_variables=["history_str", "question", "tool_list_str"])
-        formatted_prompt = prompt_template.format(history_str=history_str, question=question, tool_list_str=tool_list_str)
 
         # Truyền vào Gemini LLM
-        response = self.llm.invoke(formatted_prompt).content
+        response = self.llm.invoke(prompt).content
         logger.info("response: {}", repr(response))
 
         plan = []
@@ -107,25 +115,16 @@ class RAGAgentSystem:
 
                 plan.append({"tool": tool_name, "query": query})
 
-        logger.info(f"[Planner] Plan tạo ra: {plan}")
+        logger.info("[Planner] Plan tạo ra: {}", plan)
 
+        return {"plan": plan, "current_index": 0}
 
-        # logger.debug("\n📋 [Planner] Truy vấn cần thực hiện:")
-        # for q in queries:
-        #     logger.debug("- {}", q)
-
-        state["plan"] = plan
-        state["results"] = []
-        state["current_index"] = 0
-        return state
-
-    def _executor_node(self, state):
-        index = state["current_index"]
-        plan = state["plan"]
-        results = state["results"]
+    def _executor_node(self, state: AgentState):
+        index = state.get("current_index", 0)
+        plan = state.get("plan", [])
 
         if index >= len(plan):
-            return {**state, "done": True}
+            return {}
 
         step = plan[index]
         tool_name = step["tool"]
@@ -137,36 +136,17 @@ class RAGAgentSystem:
         else:
             result = tool.run({"indications": json.loads(query)}) if tool_name == 'recommend_by_indications' else tool.run(query)
 
-        results.append({"tool": tool_name, "query": query, "result": result})
-        
-        max_attempts = 3
-        force_end = False
-        final_answer = None
-        if index + 1 >= max_attempts:
-            useful_results = [
-                r for r in state["results"]
-                if r["result"]
-            ]
-            if not useful_results:
-                force_end = True
-                final_answer = "Không tìm được dữ liệu hữu ích sau 3 lần thử."
-
-        return {**state,
-                "results": results,
-                "current_index": index + 1,
-                "force_end": force_end,
-                "final_answer": final_answer
+        return {
+            "results": [{"tool": tool_name, "query": query, "result": result}],
+            "current_index": index + 1,
         }
 
-
-    def _should_continue(self, state):
-        if state.get("force_end", False):
-            return False  # Dừng sớm
+    def _should_continue(self, state: AgentState):
         return state.get("current_index", 0) < len(state.get("plan", []))
 
-    def _summarizer_node(self, state):
+    def _summarizer_node(self, state: AgentState):
         question = state["question"]
-        results = state["results"]
+        results = state.get("results", [])
         chat_history = state.get("chat_history", [])
 
         context = "\n".join([f"- {r['query']}: {r['result']}" for r in results])
@@ -190,15 +170,12 @@ class RAGAgentSystem:
             Question: {question}
             Helpful Answer:
             """
-        prompt_template = PromptTemplate(template=prompt, input_variables=["history_str", "context" ,"question"])
-        formatted_prompt = prompt_template.format(history_str=history_str, context=context ,question=question)
 
-        final_answer = self.llm.invoke(formatted_prompt).content
-        state["final_answer"] = final_answer
-        return state
+        final_answer = self.llm.invoke(prompt).content
+        return {"final_answer": final_answer}
 
     def _build_graph(self):
-        builder = StateGraph(dict)
+        builder = StateGraph(AgentState)
         builder.add_node("Planner", self._planner_node)
         builder.add_node("Executor", self._executor_node)
         builder.add_node("Summarizer", self._summarizer_node)
@@ -213,14 +190,12 @@ class RAGAgentSystem:
         return builder.compile()
 
     def run(self, question: str) -> str:
-        # Cập nhật memory với câu hỏi mới
-        self.memory.chat_memory.add_user_message(question)
-
-        # Build state với memory
+        # History chỉ gồm các lượt trước, câu hỏi hiện tại đã nằm trong "question"
         state = {
             "question": question,
-            "chat_history": self.memory.chat_memory.messages
+            "chat_history": list(self.memory.chat_memory.messages)
         }
+        self.memory.chat_memory.add_user_message(question)
 
         # Thực thi graph
         result_state = self.graph.invoke(state)
