@@ -5,3 +5,6 @@ src/test/*
 .env
 src/test/*
 .gradio
+neo4j/*
+mysql/*
+qdrant/*

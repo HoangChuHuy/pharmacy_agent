@@ -24,6 +24,7 @@ class MySQLConnector():
         user=user,
         password=passwd,
         port= port,
+        charset="utf8mb4",
         )
         self.database = database
         self.cursor = self.mydb.cursor()
@@ -32,7 +33,7 @@ class MySQLConnector():
 
         db_list = [db[0] for db in self.cursor.fetchall()]
         if self.database not in db_list:
-            self.cursor.execute(f"CREATE DATABASE {self.database} CHARACTER SET utf8 COLLATE utf8_general_ci")
+            self.cursor.execute(f"CREATE DATABASE {self.database} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
         self.mydb.close()
         
         self.mydb = mysql.connector.connect(
@@ -40,7 +41,8 @@ class MySQLConnector():
         user=user,
         password=passwd,
         port= port,
-        database = self.database
+        database = self.database,
+        charset="utf8mb4",
         )
 
     def check_exists_table(self, table_name:str):
@@ -107,9 +109,11 @@ class MySQLConnector():
 
     def insert_to_medicine_detail(self, detail_data):
         try:
-            query = f"INSERT INTO medicine_detailt (name, type, specification, assign, short_description, \
-                ingredient, usesage, dosage, adverseEffect, careful, preservation, price, image_url, note, FAQ, rate, QA) \
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s);"
+            # Cùng thứ tự với MedicineDetail; dữ liệu CSV cũ chỉ có 17 cột đầu nên lấy theo số giá trị truyền vào
+            columns = ["name", "type", "specification", "assign", "short_description", "ingredient", "usesage",
+                       "dosage", "adverseEffect", "careful", "preservation", "price", "image_url", "note", "FAQ",
+                       "rate", "QA", "category_root", "description"][:len(detail_data)]
+            query = f"INSERT INTO medicine_detailt ({', '.join(columns)}) VALUES ({', '.join(['%s'] * len(columns))});"
             mycursor = self.mydb.cursor()
             mycursor.execute(query, detail_data)
             self.mydb.commit()

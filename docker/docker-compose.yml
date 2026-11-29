@@ -1,4 +1,6 @@
 version: "3.8"
+# Tránh trùng project "docker" (tên thư mục) với các project khác trên máy
+name: medicine
 services:
   neo4j:
     image: neo4j:latest  
@@ -17,10 +19,9 @@ services:
   mysql:
     platform: linux/x86_64
     image: mysql:5.7.44
-    deploy:
-      replicas: 1
-      restart_policy:
-        condition: on-failure
+    restart: unless-stopped
+    # max-allowed-packet bằng MySQL cũ (3306) để chứa được các dòng lớn của vn_legal
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --max-allowed-packet=64M
     environment:
       - MYSQL_ROOT_PASSWORD=test
       - MYSQL_ROOT_HOST=%
@@ -28,15 +29,22 @@ services:
       - MYSQL_PASSWORD=test
       - MYSQL_DATABASE=medicine
     ports:
-      - "3306:3306"
+      - "3307:3306"
+    volumes:
+      - ../mysql/data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p$MYSQL_ROOT_PASSWORD"]
+      # Dùng TCP: server tạm lúc khởi tạo chỉ nghe socket nên chưa bị báo healthy sớm
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 5s
       retries: 10
       start_period: 10s
 
   qdrant:
     image: qdrant/qdrant
+    restart: unless-stopped
     ports:
-      - "6333:6333"
+      - "6335:6333"
+    volumes:
+      - ../qdrant/storage:/qdrant/storage
+      - ../qdrant/snapshots:/qdrant/snapshots
 

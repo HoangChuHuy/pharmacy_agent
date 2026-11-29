@@ -22,7 +22,7 @@ def reset_chat():
 
 if __name__== '__main__':
     with gr.Blocks() as demo:
-        gr.Markdown("## 🤖 Chatbot with RAG + Reset")
+        gr.Markdown("## 🤖 RAG-AGENT PHARMACY")
         chatbot = gr.Chatbot()
         with gr.Row():
             txt = gr.Textbox(placeholder="Nhập câu hỏi...", show_label=False)

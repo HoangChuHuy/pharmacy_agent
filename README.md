@@ -52,6 +52,10 @@ Create a `.env` file in the root directory and add the following environment var
 GOOGLE_API_KEY="YOUR_GOOGLE_API_KEY"
 EMBEDDING_MODEL="Sentence Transformer Model"
 QDRANT_COLLECTION="Qdrant collection"
+# "api" embeds through EMBEDDING_API (a Text Embeddings Inference server), "local" loads EMBEDDING_MODEL.
+# Indexing and search must use the same setting, otherwise the vectors are not comparable.
+EMBEDDING_TYPE="local"
+EMBEDDING_API="http://<tei-host>:<port>/embed"
 
 ```
 
@@ -69,7 +73,9 @@ This project uses Neo4j, MySQL, and Qdrant as services. You can start them using
 docker-compose -f docker/docker-compose.yml up -d
 ```
 
-**Note**: The `docker-compose.yml` file in the `docker` directory might have some indentation issues. Please make sure to fix them before running the command.
+The services run under the Compose project `medicine`. MySQL is published on host port `3307` and Qdrant on `6335`, so set `MYSQL_PORT=3307` in `.env`.
+
+Data is stored on disk in `neo4j/`, `mysql/` and `qdrant/` at the project root (ignored by git), so it survives removing or recreating the containers. Deleting these directories deletes the data.
 
 ### 5. Run process data
 
@@ -77,17 +83,19 @@ Import data to sql from this file: [medicine.csv](https://drive.google.com/file/
 
 ```bash
 
-usage: embedding_medicine.py [-h] [--is_spliting_chunks] [--csv_file CSV_FILE] [--embedding_index EMBEDDING_INDEX]
-                             [--is_insert_neo4j]
+usage: embedding_medicine.py [-h] [--is_spliting_chunks] [--is_embedding] [--limit LIMIT] [--csv_file CSV_FILE]
+                             [--embedding_index EMBEDDING_INDEX] [--is_insert_neo4j]
 
 Script xử lý dữ liệu với tuỳ chọn.
 
 options:
   -h, --help            show this help message and exit
-  --is_spliting_chunks  Chia dữ liệu thành chunks hay không (bool).
+  --is_spliting_chunks  Chia dữ liệu thành chunks hay không (bool). Bảng chunks được dựng lại từ đầu.
+  --is_embedding        Embedding bảng chunks vào Qdrant hay không (bool).
+  --limit LIMIT         Chỉ chunk N thuốc đầu tiên, dùng để chạy thử (0 = tất cả).
   --csv_file CSV_FILE   Đường dẫn đến file dữ liệu để insert vào trong mysql
   --embedding_index EMBEDDING_INDEX
-                        Vị trí index hiện tại trong embedding (int).
+                        Bỏ qua các chunk có id <= giá trị này, dùng để chạy tiếp embedding (int).
   --is_insert_neo4j     Có insert vào Neo4j hay không (bool).
 
 
