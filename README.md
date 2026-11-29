@@ -63,6 +63,7 @@ EMBEDDING_API="http://<tei-host>:<port>/embed"
 
 ```bash
 pip install -r requirements.txt
+pip install --upgrade mysql-connector-python
 ```
 
 ### 4. Start Services

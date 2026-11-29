@@ -162,6 +162,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.csv_file:
+        connector.create_table("medicine_detailt")
         df = pd.read_csv(args.csv_file).fillna("")
         # CSV cũ nối chỉ định bằng dấu phẩy; đổi sang " | " như dữ liệu crawl mới để Neo4j tách thống nhất
         df["assign"] = df["assign"].map(lambda a: " | ".join(x.strip() for x in str(a).split(",") if x.strip()))
