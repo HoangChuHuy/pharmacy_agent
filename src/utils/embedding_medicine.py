@@ -163,8 +163,10 @@ if __name__ == "__main__":
 
     if args.csv_file:
         df = pd.read_csv(args.csv_file).fillna("")
+        # CSV cũ nối chỉ định bằng dấu phẩy; đổi sang " | " như dữ liệu crawl mới để Neo4j tách thống nhất
+        df["assign"] = df["assign"].map(lambda a: " | ".join(x.strip() for x in str(a).split(",") if x.strip()))
         for data in tqdm(df.values):
-            connector.insert_to_medicine_detail(detail_data=data[1:].tolist())    
+            connector.insert_to_medicine_detail(detail_data=data[1:].tolist())
     
     if args.is_spliting_chunks:
         split_document(limit=args.limit)

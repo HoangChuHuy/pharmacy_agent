@@ -8,3 +8,4 @@ src/test/*
 neo4j/*
 mysql/*
 qdrant/*
+backups/*
