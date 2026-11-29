@@ -16,5 +16,7 @@ CREATE TABLE medicine_detailt (
     note TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT "Lưu ý khi sử dụng thuốc",
     FAQ TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT "Các câu hỏi thường gặp",
     rate TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT "Đánh giá về sản phẩm",
-    QA MEDIUMTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT "Các bình luận về sản phẩm"
+    QA MEDIUMTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT "Các bình luận về sản phẩm",
+    category_root VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT '' COMMENT "Danh mục cấp 1: Thuốc hoặc Thực phẩm chức năng",
+    description MEDIUMTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT "Phần giới thiệu sản phẩm"
 )

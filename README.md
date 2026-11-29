@@ -52,6 +52,10 @@ Create a `.env` file in the root directory and add the following environment var
 GOOGLE_API_KEY="YOUR_GOOGLE_API_KEY"
 EMBEDDING_MODEL="Sentence Transformer Model"
 QDRANT_COLLECTION="Qdrant collection"
+# "api" embeds through EMBEDDING_API (a Text Embeddings Inference server), "local" loads EMBEDDING_MODEL.
+# Indexing and search must use the same setting, otherwise the vectors are not comparable.
+EMBEDDING_TYPE="local"
+EMBEDDING_API="http://<tei-host>:<port>/embed"
 
 ```
 
@@ -70,7 +74,9 @@ This project uses Neo4j, MySQL, and Qdrant as services. You can start them using
 docker-compose -f docker/docker-compose.yml up -d
 ```
 
-**Note**: The `docker-compose.yml` file in the `docker` directory might have some indentation issues. Please make sure to fix them before running the command.
+The services run under the Compose project `medicine`. MySQL is published on host port `3307` and Qdrant on `6335`, so set `MYSQL_PORT=3307` in `.env`.
+
+Data is stored on disk in `neo4j/`, `mysql/` and `qdrant/` at the project root (ignored by git), so it survives removing or recreating the containers. Deleting these directories deletes the data.
 
 ### 5. Run process data
 
@@ -78,17 +84,19 @@ Import data to sql from this file: [medicine.csv](https://drive.google.com/file/
 
 ```bash
 
-usage: embedding_medicine.py [-h] [--is_spliting_chunks] [--csv_file CSV_FILE] [--embedding_index EMBEDDING_INDEX]
-                             [--is_insert_neo4j]
+usage: embedding_medicine.py [-h] [--is_spliting_chunks] [--is_embedding] [--limit LIMIT] [--csv_file CSV_FILE]
+                             [--embedding_index EMBEDDING_INDEX] [--is_insert_neo4j]
 
 Script xử lý dữ liệu với tuỳ chọn.
 
 options:
   -h, --help            show this help message and exit
-  --is_spliting_chunks  Chia dữ liệu thành chunks hay không (bool).
+  --is_spliting_chunks  Chia dữ liệu thành chunks hay không (bool). Bảng chunks được dựng lại từ đầu.
+  --is_embedding        Embedding bảng chunks vào Qdrant hay không (bool).
+  --limit LIMIT         Chỉ chunk N thuốc đầu tiên, dùng để chạy thử (0 = tất cả).
   --csv_file CSV_FILE   Đường dẫn đến file dữ liệu để insert vào trong mysql
   --embedding_index EMBEDDING_INDEX
-                        Vị trí index hiện tại trong embedding (int).
+                        Bỏ qua các chunk có id <= giá trị này, dùng để chạy tiếp embedding (int).
   --is_insert_neo4j     Có insert vào Neo4j hay không (bool).
 
 
@@ -105,10 +113,22 @@ This will start the Gradio interface at `http://localhost:8080`.
 
 ## How it Works
 
-The application uses a RAG agent to answer questions about medicines. The agent is built using `langgraph` and consists of three main components:
+The application uses a RAG agent to answer questions about medicines. The agent is built using `langgraph`:
 
-1.  **Planner**: This component receives the user's question and creates a plan of execution. It decides which tool to use based on the user's intent.
-2.  **Executor**: This component executes the plan created by the planner. It calls the appropriate tool with the given query and retrieves the information.
-3.  **Summarizer**: This component receives the information from the executor and generates a final response to the user.
+```
+START → Router ─┬─ chitchat / out_of_scope / emergency → Responder → END
+                └─ medicine → Planner → Executor (loop over steps) → Grader
+                                 ↑                                     │
+                                 └──────── not enough info ────────────┤
+                                                                       ↓
+                                                         Summarizer → END
+```
+
+1.  **Router**: Classifies the question as `medicine`, `chitchat`, `out_of_scope` or `emergency`.
+2.  **Responder**: Answers greetings and out-of-scope questions directly, and returns a fixed safety message for emergencies.
+3.  **Planner**: Creates a structured plan (Pydantic `Plan`) of at most `MAX_STEPS_PER_PLAN` tool calls. On re-plan it sees previous attempts and the Grader's feedback, and repeated steps are filtered out.
+4.  **Executor**: Runs each step of the plan. A failing tool is treated as an empty result.
+5.  **Grader**: Checks whether the retrieved information is enough to answer. If not, it sends feedback back to the Planner, up to `MAX_PLAN_ITERATIONS` planning rounds.
+6.  **Summarizer**: Generates the final answer from the retrieved information.
 
 The agent uses a combination of a Neo4j graph database and a Qdrant vector database to retrieve information. The Neo4j database stores structured information about medicines, such as their names, types, and indications. The Qdrant database stores unstructured information, such as descriptions and usage instructions. 

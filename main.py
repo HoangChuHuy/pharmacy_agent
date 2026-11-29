@@ -28,8 +28,7 @@ def reset_chat(session_id):
 
 if __name__ == '__main__':
     with gr.Blocks() as demo:
-        gr.Markdown("## 🤖 Chatbot with RAG + Reset (Session based)")
-
+        gr.Markdown("## 🤖 RAG-AGENT PHARMACY")
         session_id_state = gr.State(init_session)
 
         chatbot = gr.Chatbot()

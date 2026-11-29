@@ -6,3 +6,6 @@ src/test/*
 src/test/*
 .gradio
 neo4j/*
+mysql/*
+qdrant/*
+backups/*

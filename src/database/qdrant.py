@@ -19,25 +19,32 @@ class QdrantVectorStore:
     def __init__(
         self,
         collection_name: str,
-        embedding_model:str= EMBEDDING_MODEL, 
-        embedding_api:str = EMBEDDING_API
+        embedding_model:str= EMBEDDING_MODEL,
+        embedding_api:str = EMBEDDING_API,
+        embedding_type: Literal['api', 'local'] = EMBEDDING_TYPE
     ):
         """
         Initialize Qdrant vector store manager.
-        
+
         Args:
             collection_name (str): Name of the collection
-            vector_size (int): Size of the embedding vectors
-            qdrant_url (str): URL of the Qdrant server
+            embedding_type (str): 'api' embeds through embedding_api, 'local' loads embedding_model.
+                Indexing and search always use the same one, so vectors stay comparable.
         """
         self.collection_name = collection_name
-        self.vector_size = os.getenv("vector_size", 768)
+        self.vector_size = int(os.getenv("vector_size", 768))
         # Initialize Qdrant client
         self.client = QdrantClient(url=QDRANT_URL)
         self.embedding_model = embedding_model
         self.embedding_api = embedding_api
+        self.embedding_type = embedding_type
 
-        if self.embedding_model:
+        if self.embedding_type == "api":
+            if not self.embedding_api:
+                raise ValueError("EMBEDDING_TYPE=api nhưng chưa đặt EMBEDDING_API")
+            # Kích thước collection lấy từ chính vector API trả về
+            self.vector_size = len(self.get_embedding(["kiểm tra"])[0])
+        elif self.embedding_model:
             path = os.path.join("models", self.embedding_model)
             if os.path.exists(path=path):
                 self.model = SentenceTransformer(path, trust_remote_code=True)
@@ -45,20 +52,27 @@ class QdrantVectorStore:
                 self.model = SentenceTransformer(self.embedding_model, trust_remote_code=True)
                 self.model.save(path)
                 self.model = SentenceTransformer(path, trust_remote_code=True)
+            # Kích thước collection phải khớp với model, không dùng giá trị mặc định
+            self.vector_size = self.model.get_sentence_embedding_dimension()
 
-    def get_embedding(self, sentences:Union[List[str], str]="", emb_type: Literal['api', 'local']= 'local'):
+    def get_embedding(self, sentences:Union[List[str], str]="", emb_type: Optional[Literal['api', 'local']] = None):
+        emb_type = emb_type or self.embedding_type
         if emb_type == "local":
-            embeddings = self.model.encode(sentences)
+            embeddings = self.model.encode(sentences, batch_size=32)
             return embeddings.tolist()
         else:
             data = [sentences] if isinstance(sentences, str) else sentences
             headers = {'accept': 'application/json'}
-            response = requests.post(self.embedding_api,json=data, headers=headers)
-            if response.status_code == 200:
-                return response.json()['data']
-            else:
-                logger.warning('Error when calling api: {}', response)
-                return None
+            # EMBEDDING_API là Text Embeddings Inference (TEI): nhận {"inputs": [...]}, trả về list vector,
+            # tối đa 64 câu mỗi request. Lỗi được ném ra để nơi gọi dừng, thay vì nhận None rồi hỏng ở bước sau
+            response = requests.post(self.embedding_api, json={"inputs": data, "truncate": True},
+                                     headers=headers, timeout=120)
+            response.raise_for_status()
+            body = response.json()
+            embeddings = body["data"] if isinstance(body, dict) else body
+            if len(embeddings) != len(data):
+                raise ValueError(f"API trả về {len(embeddings)} vector cho {len(data)} câu")
+            return embeddings
 
     def create_collection(self) -> bool:
         """
@@ -107,13 +121,14 @@ class QdrantVectorStore:
             logger.error(f"Error deleting collection: {str(e)}")
             return False
     
-    def add_documents(self, documents: List[Document]) -> bool:
+    def add_documents(self, documents: List[Document], ids: Optional[List[int]] = None) -> bool:
         """
         Add documents to the collection.
-        
+
         Args:
             documents (List[Dict]): List of documents with text and metadata
-            
+            ids (List[int], optional): Point ids; the same id overwrites the old point instead of adding a duplicate
+
         Returns:
             bool: True if documents were added successfully
         """
@@ -124,11 +139,11 @@ class QdrantVectorStore:
             # Prepare documents for insertion
             points = []
             embeddings = self.get_embedding([doc.page_content for doc in documents])
-            for doc, emb in zip(documents, embeddings):
+            for i, (doc, emb) in enumerate(zip(documents, embeddings)):
                 # Generate embedding for the document text
                 # Create point with embedding and metadata
                 point = models.PointStruct(
-                    id=str(uuid.uuid4()),
+                    id=ids[i] if ids else str(uuid.uuid4()),
                     vector=emb,
                     payload={
                         "text": doc.page_content,
@@ -149,7 +164,7 @@ class QdrantVectorStore:
             return False
         
     def search(self, query: str, k: int = 5):
-        query_embedding = self.get_embedding([query], 'local')[0]
+        query_embedding = self.get_embedding([query])[0]
 
         # Search for similar vectors
         results = self.client.search(

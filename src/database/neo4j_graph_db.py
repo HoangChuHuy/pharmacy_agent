@@ -16,74 +16,91 @@ class Neo4j:
         self.driver = GraphDatabase.driver(uri, auth=(user, password))
         self.mysql_conntector = MySQLConnector()
     
-    def insert_to_db(self):
-        query = f"SELECT name, type, assign, ingredient, specification, short_description, price, note FROM medicine_detailt where assign != ''"
-        
+    def insert_to_db(self, batch_size: int = 1000):
+        """Dựng lại toàn bộ graph từ medicine_detailt: xóa graph cũ, rồi tạo node và cạnh theo batch.
+
+        Mọi sản phẩm đều có node; sản phẩm không có chỉ định chỉ thiếu cạnh "CHỈ ĐỊNH".
+        """
+        # Cột đầu là id: driver MySQL hiện tại đọc sai các dòng có cột đầu rỗng
+        query = ("SELECT id, name, type, assign, ingredient, specification, short_description, price, note, category_root "
+                 "FROM medicine_detailt ORDER BY id")
         data = self.mysql_conntector.custom_query(query)
+        if data is None:
+            raise RuntimeError("Không đọc được medicine_detailt")
 
         nodes = {}
-        relationships = []
+        relationships = set()
+        no_ingredient = 0
+
+        def node_id(key, meta_data=None):
+            if key not in nodes:
+                nodes[key] = (str(uuid.uuid4()), meta_data or {})
+            elif meta_data and not nodes[key][1]:
+                # Tên sản phẩm trùng với một node thành phần/chỉ định đã tạo trước: giữ id, gắn metadata
+                nodes[key] = (nodes[key][0], meta_data)
+            return nodes[key][0]
+
         for d in data:
-            name, type, assign, ingredient = d[:4]
-            name, type, assign, ingredient = name.lower(), type.lower(), assign.lower(), ingredient.lower()
+            name, type, assign, ingredient = [(value or "").strip().lower() for value in d[1:5]]
+            if not name:
+                continue
+            meta_data = dict(zip(["specification", "short_description", "price", "note", "category_root"],
+                                 [value or "" for value in d[5:]]))
+            source = node_id(name, meta_data)
 
-            if name not in nodes:
-                meta_data = dict(zip(["specification", "short_description", "price", "note"], d[4:]))
-                nodes[name] = (str(uuid.uuid4()), meta_data)
+            if type:
+                relationships.add((source, node_id(type), "LOẠI THUỐC"))
 
-            if type and type not in nodes:
-                nodes[type] = (str(uuid.uuid4()), {})
-            relationships.append({
-                "source": nodes[name][0],
-                "target": nodes[type][0],
-                "type": "LOẠI THUỐC"
-            })
-
-            assigns_list = assign.split(",")
-            for assign_object in assigns_list:
+            # Chỉ định nối bằng " | " vì tên có thể chứa dấu phẩy ("Viêm, đau răng").
+            # Dữ liệu CSV cũ (nối bằng dấu phẩy) được đổi sang định dạng này lúc nạp vào MySQL
+            for assign_object in assign.split("|"):
                 assign_object = assign_object.strip()
                 if assign_object:
-                    if assign_object not in nodes:
-                        nodes[assign_object] = (str(uuid.uuid4()), {})
-                    relationships.append({
-                        "source": nodes[name][0],
-                        "target": nodes[assign_object][0],
-                        "type": "CHỈ ĐỊNH"})
-            try:    
-                ingredient_list = ingredient.split("\n")
-                keyword_wrap = ingredient_list.index("hàm lượng")
-                
-                for ingredient_object in ingredient_list[keyword_wrap+1::2]:
-                    ingredient_object = ingredient_object.strip()
-                    if ingredient_object:
-                        if ingredient_object not in nodes:
-                            nodes[ingredient_object] = (str(uuid.uuid4()), {})
-                        relationships.append({
-                            "source": nodes[name][0],
-                            "target": nodes[ingredient_object][0],
-                            "type": "THÀNH PHẦN"})
-            except Exception as err:
-                print(f"err: {err}, ingredient:{ingredient}")
-                        
-        with self.driver.session() as session: 
-            for name, node_data in nodes.items():
-                node_id, meta_data = node_data
-                session.run(
-                    "CREATE (n:Entity {id: $id, name: $name, metadata: $metadata})",
-                    id=node_id,
-                    name=name,
-                    metadata=json.dumps(meta_data, ensure_ascii=False)
-                )
+                    relationships.add((source, node_id(assign_object), "CHỈ ĐỊNH"))
 
-            # Create relationships in Neo4j
-            for relationship in relationships:
-                session.run(
-                    "MATCH (a:Entity {id: $source_id}), (b:Entity {id: $target_id}) "
-                    "CREATE (a)-[:RELATIONSHIP {type: $type}]->(b)",
-                    source_id=relationship["source"],
-                    target_id=relationship["target"],
-                    type=relationship["type"]
-                )
+            ingredient_list = ingredient.split("\n")
+            if "hàm lượng" not in ingredient_list:
+                no_ingredient += 1
+                continue
+            keyword_wrap = ingredient_list.index("hàm lượng")
+            for ingredient_object in ingredient_list[keyword_wrap+1::2]:
+                ingredient_object = ingredient_object.strip()
+                if ingredient_object:
+                    relationships.add((source, node_id(ingredient_object), "THÀNH PHẦN"))
+
+        node_rows = [{"id": i, "name": name, "metadata": json.dumps(meta_data, ensure_ascii=False)}
+                     for name, (i, meta_data) in nodes.items()]
+        rel_rows = [{"source": s, "target": t, "type": rel_type} for s, t, rel_type in relationships]
+
+        with self.driver.session() as session:
+            # Không có index thì mỗi cạnh phải quét toàn bộ node để tìm theo id
+            session.run("CREATE INDEX entity_id IF NOT EXISTS FOR (n:Entity) ON (n.id)").consume()
+            session.run("CALL db.awaitIndexes()").consume()
+
+            deleted = 0
+            while True:
+                count = session.run("MATCH (n:Entity) WITH n LIMIT 10000 DETACH DELETE n RETURN count(*)").single()[0]
+                if not count:
+                    break
+                deleted += count
+            logger.info("Đã xóa {} node cũ", deleted)
+
+            for i in range(0, len(node_rows), batch_size):
+                session.run("UNWIND $rows AS row CREATE (:Entity {id: row.id, name: row.name, metadata: row.metadata})",
+                            rows=node_rows[i:i + batch_size]).consume()
+            for i in range(0, len(rel_rows), batch_size):
+                session.run("UNWIND $rows AS row "
+                            "MATCH (a:Entity {id: row.source}), (b:Entity {id: row.target}) "
+                            "CREATE (a)-[:RELATIONSHIP {type: row.type}]->(b)",
+                            rows=rel_rows[i:i + batch_size]).consume()
+
+            saved_nodes = session.run("MATCH (n:Entity) RETURN count(n)").single()[0]
+            saved_rels = session.run("MATCH (:Entity)-[r:RELATIONSHIP]->(:Entity) RETURN count(r)").single()[0]
+
+        ok = saved_nodes == len(node_rows) and saved_rels == len(rel_rows)
+        logger.log("SUCCESS" if ok else "WARNING",
+                   "Neo4j: {} / {} node, {} / {} cạnh, {} sản phẩm không có thông tin thành phần",
+                   saved_nodes, len(node_rows), saved_rels, len(rel_rows), no_ingredient)
 
 
     def find_medicine_exact(self, name: str) -> Optional[Dict[str, Any]]:

@@ -19,6 +19,8 @@ class MedicineDetail(BaseModel):
     FAQ: str = Field("", description="Các câu hỏi thường gặp")
     rate: str = Field("", description="Đánh giá về sản phẩm")
     QA: str = Field("", description="Các bình luận về sản phẩm")
+    category_root: str = Field("", description="Danh mục cấp 1: Thuốc hoặc Thực phẩm chức năng (không phải là thuốc)")
+    description: str = Field("", description="Phần giới thiệu sản phẩm")
 
 
 
