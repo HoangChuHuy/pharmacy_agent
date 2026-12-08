@@ -11,9 +11,15 @@ from typing import List, Union, Literal
 from sentence_transformers import SentenceTransformer
 from loguru import logger
 import requests
+from urllib.parse import urlparse
 from src.config.configs import *
+from src.craw_data.http_retry import RETRY_STATUS, request_with_retry
 from tqdm import tqdm
 load_dotenv()
+
+# TEI trả 429 khi hàng đợi đầy (đang bận), nên thử lại thay vì dừng cả quá trình embedding
+EMBEDDING_RETRY_STATUS = RETRY_STATUS | {429}
+
 
 class QdrantVectorStore:
     def __init__(
@@ -42,8 +48,13 @@ class QdrantVectorStore:
         if self.embedding_type == "api":
             if not self.embedding_api:
                 raise ValueError("EMBEDDING_TYPE=api nhưng chưa đặt EMBEDDING_API")
+            # Dùng chung một kết nối cho mọi request thay vì mở kết nối mới mỗi batch
+            self.session = requests.Session()
             # Kích thước collection lấy từ chính vector API trả về
-            self.vector_size = len(self.get_embedding(["kiểm tra"])[0])
+            try:
+                self.vector_size = len(self.get_embedding(["kiểm tra"])[0])
+            except Exception as err:
+                raise RuntimeError(f"Không gọi được EMBEDDING_API {self.embedding_api}: {err}") from err
         elif self.embedding_model:
             path = os.path.join("models", self.embedding_model)
             if os.path.exists(path=path):
@@ -61,18 +72,44 @@ class QdrantVectorStore:
             embeddings = self.model.encode(sentences, batch_size=32)
             return embeddings.tolist()
         else:
-            data = [sentences] if isinstance(sentences, str) else sentences
-            headers = {'accept': 'application/json'}
-            # EMBEDDING_API là Text Embeddings Inference (TEI): nhận {"inputs": [...]}, trả về list vector,
-            # tối đa 64 câu mỗi request. Lỗi được ném ra để nơi gọi dừng, thay vì nhận None rồi hỏng ở bước sau
-            response = requests.post(self.embedding_api, json={"inputs": data, "truncate": True},
-                                     headers=headers, timeout=120)
-            response.raise_for_status()
-            body = response.json()
-            embeddings = body["data"] if isinstance(body, dict) else body
-            if len(embeddings) != len(data):
-                raise ValueError(f"API trả về {len(embeddings)} vector cho {len(data)} câu")
+            data = [sentences] if isinstance(sentences, str) else list(sentences)
+            # Server giới hạn số câu mỗi request, nên chia nhỏ theo EMBEDDING_API_BATCH_SIZE
+            embeddings = []
+            for i in range(0, len(data), EMBEDDING_API_BATCH_SIZE):
+                embeddings.extend(self._embed_batch_api(data[i:i + EMBEDDING_API_BATCH_SIZE]))
             return embeddings
+
+    def _embed_batch_api(self, batch: List[str]) -> List[List[float]]:
+        """Gọi EMBEDDING_API cho một batch. Lỗi được ném ra để nơi gọi dừng, thay vì nhận None rồi hỏng ở bước sau.
+
+        Hỗ trợ hai định dạng, nhận biết qua đường dẫn của URL:
+        - TEI `/embed`: gửi {"inputs": [...]}, trả về list vector.
+        - OpenAI-compatible `.../embeddings` (TEI, vLLM, Ollama, LiteLLM): gửi {"input": [...], "model": ...},
+          trả về {"data": [{"index": i, "embedding": [...]}, ...]}.
+        """
+        if urlparse(self.embedding_api).path.rstrip("/").endswith("/embeddings"):
+            payload = {"input": batch}
+            if self.embedding_model:
+                payload["model"] = self.embedding_model
+        else:
+            payload = {"inputs": batch, "truncate": True}
+
+        response = request_with_retry(self.session, "POST", self.embedding_api, json=payload,
+                                      headers={"accept": "application/json"}, timeout=120,
+                                      retry_status=EMBEDDING_RETRY_STATUS)
+        if not response.ok:
+            # Body của TEI/vLLM ghi rõ nguyên nhân (vd. batch quá lớn), raise_for_status() thì không
+            raise RuntimeError(f"EMBEDDING_API trả về {response.status_code}: {response.text[:500]}")
+
+        body = response.json()
+        if isinstance(body, dict):
+            items = sorted(body["data"], key=lambda item: item.get("index", 0))
+            embeddings = [item["embedding"] for item in items]
+        else:
+            embeddings = body
+        if len(embeddings) != len(batch):
+            raise ValueError(f"API trả về {len(embeddings)} vector cho {len(batch)} câu")
+        return embeddings
 
     def create_collection(self) -> bool:
         """

@@ -8,6 +8,10 @@ from typing import List, Any, Dict, Optional
 from collections import defaultdict
 import json
 
+# Node loại thuốc/chỉ định/thành phần được tạo với metadata rỗng ("{}"), chỉ node sản phẩm có metadata.
+# Mọi node đều mang label :Entity nên đây là cách tách sản phẩm cho đến khi chuyển sang schema có label riêng
+IS_MEDICINE = "d.metadata <> '{}'"
+
 
 class Neo4j: 
     def __init__(self, uri:str = NEO4J_URI, user:str = NEO4J_USERNAME,
@@ -110,8 +114,8 @@ class Neo4j:
         :return: Properties of the medicine node or None if not found
         """
         query = (
-            'MATCH (d: Entity) '
-            'WHERE d.name = $name '
+            'MATCH (d:Entity) '
+            f'WHERE d.name = $name AND {IS_MEDICINE} '
             'RETURN d LIMIT 1'
         )
         with self.driver.session() as session:
@@ -131,15 +135,15 @@ class Neo4j:
             # convert both sides to lowercase for contains
             # use CONTAINS for substring fallback
             cypher = (
-                'MATCH (d: Entity) '
-                'WHERE toLower(d.name) CONTAINS toLower($pattern) '
+                'MATCH (d:Entity) '
+                f'WHERE toLower(d.name) CONTAINS toLower($pattern) AND {IS_MEDICINE} '
                 'RETURN d'
             )
             params = {"pattern": pattern}
         else:
             cypher = (
-                'MATCH (d: Entity) '
-                'WHERE d.name =~ $pattern '
+                'MATCH (d:Entity) '
+                f'WHERE d.name =~ $pattern AND {IS_MEDICINE} '
                 'RETURN d'
             )
             params = {"pattern": pattern}
@@ -217,18 +221,22 @@ class Neo4j:
         self,
         indications: List[str],
         min_match: int = 1,
+        limit: int = 100,
     ) -> List[Dict[str, Any]]:
+        """Tìm thuốc có cạnh CHỈ ĐỊNH tới node chứa từ khoá; match_count là số từ khoá khớp được."""
+        # Tìm node chỉ định trước rồi mới đi ngược về thuốc, thay vì quét toàn bộ cạnh trong graph
         query = (
             "UNWIND $inds AS ind_key "
-            "MATCH (d)-[r]->(i) "
-            "WHERE toLower(i.name) CONTAINS toLower(ind_key) AND r.type='CHỈ ĐỊNH'"
-            "WITH d, count(i) AS match_count "
+            "MATCH (i:Entity) WHERE toLower(i.name) CONTAINS toLower(ind_key) "
+            "MATCH (d:Entity)-[:RELATIONSHIP {type: 'CHỈ ĐỊNH'}]->(i) "
+            "WITH d, count(DISTINCT ind_key) AS match_count "
             "WHERE match_count >= $min_match "
             "RETURN d, match_count "
-            "ORDER BY match_count DESC "
+            "ORDER BY match_count DESC, d.name "
+            "LIMIT $limit"
         )
         with self.driver.session() as session:
-            result = session.run(query, inds=indications, min_match=min_match)
+            result = session.run(query, inds=indications, min_match=min_match, limit=limit)
             recommendations = []
             for record in result:
                 medicine_props = dict(record['d'])

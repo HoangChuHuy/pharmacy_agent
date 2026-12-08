@@ -10,6 +10,8 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "")
 EMBEDDING_API = os.getenv("EMBEDDING_API", "")
 # "api": gọi EMBEDDING_API, "local": load EMBEDDING_MODEL trên máy. Index và search phải dùng cùng một cách
 EMBEDDING_TYPE = os.getenv("EMBEDDING_TYPE", "local")
+# Số câu tối đa mỗi request tới EMBEDDING_API; TEI mặc định chỉ nhận 32 (--max-client-batch-size)
+EMBEDDING_API_BATCH_SIZE = int(os.getenv("EMBEDDING_API_BATCH_SIZE", "32"))
 QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "test")
 GOOGLE_API_KEY= os.getenv("GOOGLE_API_KEY", "")
 LLM_MODEL= os.getenv("LLM_MODEL","gemini-1.5-flash")

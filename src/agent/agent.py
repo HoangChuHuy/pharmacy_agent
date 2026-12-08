@@ -393,13 +393,13 @@ class RAGAgentSystem:
             "question": question,
             "chat_history": list(self.memory.chat_memory.messages)
         }
-        self.memory.chat_memory.add_user_message(question)
 
         # Thực thi graph
         result_state = self.graph.invoke(state)
 
-        # Lưu trả lời vào memory
+        # Chỉ lưu vào memory khi graph chạy xong, để lượt lỗi không để lại câu hỏi không có trả lời
         final_answer = result_state.get("final_answer", "Không có kết quả.")
+        self.memory.chat_memory.add_user_message(question)
         self.memory.chat_memory.add_ai_message(final_answer)
 
         return final_answer
