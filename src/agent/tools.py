@@ -12,13 +12,13 @@ qdrant_connector = QdrantVectorStore(collection_name=QDRANT_COLLECTION)
 
 
 @tool
-def search_by_name(user_query: str, neo4j_connector= neo4j_connector, top_k:int = 5) -> List[List[str]]:
+def search_by_name(user_query: str, neo4j_connector= neo4j_connector, top_k:int = 5) -> str:
     """
     Search for medicine information in the Neo4j graph database based on a keyword or partial name.
 
-    This function extracts the medicine name from the `user_query`, performs a regex-based
-    search using the Neo4j connector, and returns detailed information (metadata) about 
-    all matching medicines as a formatted string.
+    Performs a case-insensitive substring match of `user_query` against medicine names
+    and returns the metadata (specification, short description, price, note, category)
+    of up to `top_k` matching medicines.
 
     Note:
         This function is for retrieving detailed information about a specific medicine 
@@ -26,13 +26,12 @@ def search_by_name(user_query: str, neo4j_connector= neo4j_connector, top_k:int 
 
     Args:
         user_query (str):
-            The input query string from the user. If the query contains a '|' character,
-            only the part after the last '|' is treated as the medicine name for searching.
+            The medicine name (or part of it) to search for, already extracted by the planner.
 
     Returns:
         str:
-            A formatted string containing the name and metadata of each matching medicine 
-            found in the Neo4j database.
+            A formatted string containing the name and metadata of each matching medicine,
+            or an empty string if nothing matches.
     """
     
     logger.success("Using search by find exact name with query: {}", user_query)
@@ -49,19 +48,17 @@ def search_by_name(user_query: str, neo4j_connector= neo4j_connector, top_k:int 
     return text
 
 @tool
-def search_by_query(user_query: str, qdrant_connector = qdrant_connector) -> List[List[str]]:
+def search_by_query(user_query: str, qdrant_connector = qdrant_connector) -> str:
     """ Used in cases where the user's question does not refer to any object, or is about an object unrelated to basic knowledge such as: name, type, specification, assign, short_description, ingredient, price
 
         Args:
-            user_query (str): The query of user using to search in vector database.
+            user_query (str): The full Vietnamese query used for semantic search in the vector database.
         Returns:
-            List[List[str]]: top 5 results with the most similar query
+            str: text of the most similar chunks, one per line
     """
 
     logger.success("Using search by Qdrant with query: {}", user_query)
-    split_text = user_query.split("|")
-    medicine_name = split_text[0]
-    vector_result = qdrant_connector.search(query=medicine_name)
+    vector_result = qdrant_connector.search(query=user_query)
     
     result = ""
 
@@ -73,39 +70,38 @@ def search_by_query(user_query: str, qdrant_connector = qdrant_connector) -> Lis
     return result
 
 @tool
-def recommend_alternatives(keyword, top_k=5, searcher = neo4j_connector):
+def recommend_alternatives(keyword: str, top_k=5, searcher = neo4j_connector) -> str:
     """
     Recommend alternative medicines based on medicine type and indications using a Neo4j graph database.
 
     This function performs the following steps:
         1. Finds the medicine node(s) matching the given keyword using regex search.
-        2. Selects the best matching medicine as the target.
-        3. Retrieves the medicine's types and indications.
-        4. Finds other medicines that share the same type(s) or indication(s).
-        5. Scores alternative medicines based on how many attributes they share with the target medicine.
-           (1 point for same type, 1 point for same indication)
+        2. Selects the first matching medicine as the target.
+        3. Retrieves the medicine's types, indications and ingredients.
+        4. Finds other medicines that share the same type(s), indication(s) or ingredient(s).
+        5. Scores alternative medicines based on how many attributes they share with the target medicine
+           (1 point for each shared type, indication or ingredient).
         6. Returns the top_k alternative medicines sorted by their relevance score.
 
     Args:
-        searcher (GraphSearcher): 
-            An instance of GraphSearcher used to query the Neo4j database.
         keyword (str): 
             A keyword or partial name used to search for the target medicine.
         top_k (int, optional): 
             The maximum number of alternative medicines to return. Defaults to 5.
+        searcher (Neo4j): 
+            The Neo4j connector used to query the graph.
 
     Returns:
-        list of dict: 
-            A list of dictionaries representing the recommended alternative medicines. 
-            Each dictionary contains:
-                - 'metadata' (dict): Metadata of similarity medicine found.
+        str: 
+            One line per alternative medicine with its name and short description,
+            or an empty string if the target medicine is not found.
     """
 
     logger.info("Find similarity medicine with query: {}", keyword)
 
     candidates = searcher.find_medicine_regex(keyword, case_insensitive=True)
     if not candidates:
-        return []
+        return ""
     medicine = candidates[0]
     medicine_id = medicine["id"]
 
@@ -160,19 +156,18 @@ def recommend_alternatives(keyword, top_k=5, searcher = neo4j_connector):
     return result_match
 
 @tool
-def recommend_by_indications(indications: List[str], top_k=5, searcher = neo4j_connector):
+def recommend_by_indications(indications: List[str], top_k=5, searcher = neo4j_connector) -> str:
     """
         Recommend medicines based on given indication keywords.
 
-        Matches medicines that have CHỈ_ĐỊNH relationships to nodes whose 'name' property matches provided keywords.
-        Scores each medicine by the number of matching indications and returns top hits.
+        Matches medicines that have "CHỈ ĐỊNH" relationships to nodes whose 'name' contains one of the keywords.
+        Scores each medicine by the number of keywords matched and returns the top hits.
 
         :param indications: List of indication keywords to match (substring match).
-        :param min_match: Minimum number of indication matches required to include a medicine.
-        :param limit: Maximum number of medicine recommendations to return.
-        :return: List of dicts with keys 'medicine' (node properties) and 'match_count'.
+        :param top_k: Maximum number of medicine recommendations to return.
+        :return: One line per medicine with its name, short description and ingredients.
         """
-    data = searcher.find_medicines_by_indications(indications=indications)
+    data = searcher.find_medicines_by_indications(indications=indications, limit=top_k)
     result = ""
     for d in data[:top_k]:
         medicine_infor = d.get('medicine')

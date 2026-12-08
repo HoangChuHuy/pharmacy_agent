@@ -56,6 +56,10 @@ QDRANT_COLLECTION="Qdrant collection"
 # Indexing and search must use the same setting, otherwise the vectors are not comparable.
 EMBEDDING_TYPE="local"
 EMBEDDING_API="http://<tei-host>:<port>/embed"
+# Also accepts an OpenAI-compatible endpoint (TEI, vLLM, Ollama...): "http://<host>:<port>/v1/embeddings",
+# in which case EMBEDDING_MODEL is sent as the "model" field.
+# Max sentences per request; TEI accepts 32 by default (--max-client-batch-size).
+EMBEDDING_API_BATCH_SIZE=32
 
 ```
 

@@ -83,18 +83,24 @@ class MySQLConnector():
             logger.error(f"Error when insert to table: {err}")
     
 
-    def custom_query(self, query:str, data=None, cursor_template = None):
+    def custom_query(self, query:str, data=None, cursor_template = None, as_dict: bool = False):
+        """Chạy query và trả list tuple; trả list dict khi as_dict=True hoặc có cursor_template."""
+        mycursor = None
         try:
-            mycursor = self.mydb.cursor()
+            # Kết nối có thể đã bị MySQL đóng sau thời gian chờ dài (vd. lúc đang embedding)
+            self.mydb.ping(reconnect=True)
+            mycursor = self.mydb.cursor(dictionary=as_dict or cursor_template is not None)
             if data is not None:
                 mycursor.execute(query, data)
             else:
                 mycursor.execute(query)
-            myresult = mycursor.fetchall()
-            return myresult
+            return mycursor.fetchall()
         except mysql.connector.Error as err:
             logger.error(f"Error when query to database: {err}")
             return None
+        finally:
+            if mycursor is not None:
+                mycursor.close()
 
     
     def update_medicine(self, id:str, assign:str):
